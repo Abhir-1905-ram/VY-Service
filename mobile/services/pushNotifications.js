@@ -26,8 +26,7 @@ function loadNotifications() {
 
 export function isPushRecipient(user) {
   if (!user) return false;
-  if (user.role === 'admin') return true;
-  return user.role === 'employee' && user.employeeKind !== 'sales';
+  return user.role === 'admin' || user.role === 'employee';
 }
 
 async function ensureAndroidChannel(Notifications) {
@@ -102,56 +101,99 @@ export async function syncPushRegistration(user) {
 
 function orderMessage(order) {
   const who = String(order?.createdByName || 'Sales').trim() || 'Sales';
-  const shop = String(order?.shopName || 'a shop').trim() || 'a shop';
-  const place = String(order?.place || '').trim();
-  return place ? `${who} saved an order for ${shop}, ${place}` : `${who} saved an order for ${shop}`;
+  const notes = String(order?.notes || '').trim();
+  const line = `${who} have given a order`;
+  return notes ? `${line}\n${notes}` : line;
+}
+
+async function salesEmployeeIds() {
+  const { data, error } = await supabase.from('employees').select('id, employee_kind').eq('employee_kind', 'sales');
+  if (error) return null;
+  return new Set((data || []).map((row) => row.id));
+}
+
+async function sendMessages(messages) {
+  for (let index = 0; index < messages.length; index += 100) {
+    const chunk = messages.slice(index, index + 100);
+    const response = await fetch('https://exp.host/--/api/v2/push/send', {
+      method: 'POST',
+      headers: {
+        Accept: 'application/json',
+        'Accept-encoding': 'gzip, deflate',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(chunk),
+    });
+    const payload = await response.json().catch(() => null);
+    const tickets = Array.isArray(payload?.data) ? payload.data : [];
+    const expired = tickets
+      .map((ticket, ticketIndex) => (
+        ticket?.status === 'error' && ticket?.details?.error === 'DeviceNotRegistered'
+          ? chunk[ticketIndex]?.to
+          : null
+      ))
+      .filter(Boolean);
+    if (expired.length) {
+      await supabase.from('push_tokens').delete().in('token', expired);
+    }
+  }
+}
+
+function pushMessage(token, title, body, orderId, type) {
+  return {
+    to: token,
+    sound: 'default',
+    title,
+    body,
+    priority: 'high',
+    channelId: CHANNEL_ID,
+    data: { orderId: orderId || '', type },
+  };
 }
 
 export async function notifyNewOrder(order) {
   try {
     const { data, error } = await supabase
       .from('push_tokens')
-      .select('token, recipient_role')
+      .select('token, recipient_role, employee_id')
       .in('recipient_role', ['admin', 'employee']);
     if (error || !data?.length) return;
+    const salesIds = await salesEmployeeIds();
+    if (!salesIds) return;
 
     const messages = data
-      .filter((row) => row?.token && (row.recipient_role === 'admin' || row.recipient_role === 'employee'))
-      .map((row) => ({
-        to: row.token,
-        sound: 'default',
-        title: 'New order',
-        body: orderMessage(order),
-        priority: 'high',
-        channelId: CHANNEL_ID,
-        data: { orderId: order?.id || '', type: 'new_order' },
-      }));
-
-    for (let index = 0; index < messages.length; index += 100) {
-      const chunk = messages.slice(index, index + 100);
-      const response = await fetch('https://exp.host/--/api/v2/push/send', {
-        method: 'POST',
-        headers: {
-          Accept: 'application/json',
-          'Accept-encoding': 'gzip, deflate',
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify(chunk),
-      });
-      const payload = await response.json().catch(() => null);
-      const tickets = Array.isArray(payload?.data) ? payload.data : [];
-      const expired = tickets
-        .map((ticket, ticketIndex) => (
-          ticket?.status === 'error' && ticket?.details?.error === 'DeviceNotRegistered'
-            ? chunk[ticketIndex]?.to
-            : null
-        ))
-        .filter(Boolean);
-      if (expired.length) {
-        await supabase.from('push_tokens').delete().in('token', expired);
-      }
-    }
+      .filter((row) => {
+        if (!row?.token) return false;
+        if (row.recipient_role === 'admin') return true;
+        return row.recipient_role === 'employee' && !salesIds.has(row.employee_id);
+      })
+      .map((row) => pushMessage(row.token, 'New order', orderMessage(order), order?.id, 'new_order'));
+    await sendMessages(messages);
   } catch (error) {
     console.warn('Order notification failed:', error?.message || error);
+  }
+}
+
+export async function notifyOrderStatus(order, status, actorName) {
+  try {
+    if (status !== 'Viewed' && status !== 'Delivered') return;
+    if (!order?.createdBy) return;
+    const { data, error } = await supabase
+      .from('push_tokens')
+      .select('token, employee_id')
+      .eq('employee_id', order.createdBy);
+    if (error || !data?.length) return;
+
+    const who = String(actorName || 'Admin').trim() || 'Admin';
+    const shop = String(order.shopName || '').trim();
+    const action = status === 'Delivered' ? 'delivered' : 'viewed';
+    const body = shop ? `${who} ${action} your order for ${shop}` : `${who} ${action} your order`;
+    const title = status === 'Delivered' ? 'Order delivered' : 'Order viewed';
+    const messages = data
+      .filter((row) => row?.token && row.employee_id === order.createdBy)
+      .map((row) => pushMessage(row.token, title, body, order.id, status === 'Delivered' ? 'order_delivered' : 'order_viewed'));
+    await sendMessages(messages);
+  } catch (error) {
+    console.warn('Order status notification failed:', error?.message || error);
   }
 }

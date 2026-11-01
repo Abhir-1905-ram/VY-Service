@@ -3,6 +3,7 @@ import { View, Text, FlatList, StyleSheet, Alert, RefreshControl, TouchableOpaci
 import { useFocusEffect } from '@react-navigation/native';
 import { AuthContext } from '../../contexts/AuthContext';
 import { deleteOrder, getOrders, updateOrderStatus } from '../../services/api';
+import { notifyOrderStatus } from '../../services/pushNotifications';
 import { formatDate } from '../../utils/dateTime';
 import Screen from '../../components/Screen';
 import AppHeader from '../../components/AppHeader';
@@ -112,7 +113,12 @@ export default function OrderListScreen({ navigation, route }) {
   const onStatus = async (order, status) => {
     const viewerName = user?.role === 'admin' ? 'Admin' : (user?.username || '');
     const res = await updateOrderStatus(order.id, status, viewerName);
-    if (res.success) load();
+    if (res.success) {
+      if (status === 'Viewed' || status === 'Delivered') {
+        await notifyOrderStatus(order, status, viewerName);
+      }
+      load();
+    }
     else Alert.alert('Could not update', res.message || 'Try again');
   };
 
